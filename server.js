@@ -2092,6 +2092,91 @@ const server = http.createServer((req, res) => {
       });
       return;
     }
+    // ── Chat API ──────────────────────────────────────────────────────
+    if (req.url === '/api/chat/sessions') {
+      const { execSync } = require('child_process');
+      try {
+        const raw = execSync('openclaw acp client --session agent:main:main --message "HEARTBEAT_OK" --json 2>/dev/null || echo "[]"', { timeout: 10000, encoding: 'utf8' });
+        // Just return active sessions from the sessions dir
+        const sessions = getSessionsJson();
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify(sessions));
+      } catch(e) {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify([]));
+      }
+      return;
+    }
+    if (req.url === '/api/chat/send' && req.method === 'POST') {
+      let body = '';
+      req.on('data', c => { body += c; if (body.length > 65536) req.destroy(); });
+      req.on('end', () => {
+        try {
+          const { agent, message, sessionId } = JSON.parse(body);
+          if (!message || typeof message !== 'string') {
+            res.writeHead(400, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ error: 'Message is required' }));
+            return;
+          }
+          const safeAgent = (agent || 'main').replace(/[^a-zA-Z0-9_-]/g, '');
+          const safeMsg = message.replace(/'/g, "'\\''");
+          const sessionArg = sessionId ? ` --session-id '${sessionId.replace(/[^a-zA-Z0-9:._-]/g, '')}'` : '';
+          const cmd = `openclaw agent --agent '${safeAgent}' --message '${safeMsg}'${sessionArg} --json --timeout 300`;
+          exec(cmd, { timeout: 310000, maxBuffer: 1024 * 1024 * 5 }, (err, stdout, stderr) => {
+            if (err && !stdout) {
+              res.writeHead(500, { 'Content-Type': 'application/json' });
+              res.end(JSON.stringify({ error: err.message, stderr: (stderr || '').slice(0, 500) }));
+              return;
+            }
+            try {
+              const result = JSON.parse(stdout);
+              res.writeHead(200, { 'Content-Type': 'application/json' });
+              res.end(JSON.stringify(result));
+            } catch(pe) {
+              res.writeHead(200, { 'Content-Type': 'application/json' });
+              res.end(JSON.stringify({ reply: stdout.trim(), raw: true }));
+            }
+          });
+        } catch(e) {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'Invalid JSON body' }));
+        }
+      });
+      return;
+    }
+    if (req.url.startsWith('/api/chat/history/')) {
+      const agent = req.url.split('/api/chat/history/')[1].replace(/[^a-zA-Z0-9_-]/g, '') || 'main';
+      const agentDir = path.join(OPENCLAW_DIR, 'agents', agent, 'sessions');
+      const messages = [];
+      try {
+        if (fs.existsSync(agentDir)) {
+          const files = fs.readdirSync(agentDir).filter(f => f.endsWith('.jsonl')).sort();
+          // Get last 3 session files for recent history
+          const recentFiles = files.slice(-3);
+          for (const file of recentFiles) {
+            const lines = fs.readFileSync(path.join(agentDir, file), 'utf8').split('\n').filter(Boolean);
+            for (const line of lines) {
+              try {
+                const entry = JSON.parse(line);
+                if (entry.role && entry.content) {
+                  messages.push({
+                    role: entry.role,
+                    content: typeof entry.content === 'string' ? entry.content : JSON.stringify(entry.content),
+                    timestamp: entry.timestamp || entry.ts || null,
+                    sessionId: file.replace('.jsonl', '')
+                  });
+                }
+              } catch {}
+            }
+          }
+        }
+      } catch(e) {}
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ agent, messages: messages.slice(-100) }));
+      return;
+    }
+    // ── End Chat API ─────────────────────────────────────────────────
+
     if (req.url === '/api/sys-security') {
       const { execSync } = require('child_process');
       const run = (cmd) => { try { return execSync(cmd, { timeout: 10000 }).toString().replace(/</g, '&lt;').replace(/>/g, '&gt;'); } catch(e) { return e.stdout ? e.stdout.toString().replace(/</g, '&lt;').replace(/>/g, '&gt;') : 'Error: ' + e.message; } };
